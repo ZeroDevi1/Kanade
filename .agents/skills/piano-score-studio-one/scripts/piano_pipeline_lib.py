@@ -30,7 +30,12 @@ import numpy as np
 import soundfile as sf
 
 _ENV_TEMPLATE = os.environ.get("STUDIO_ONE_TEMPLATE_SONG", "").strip()
-TEMPLATE_SONG = Path(_ENV_TEMPLATE) if _ENV_TEMPLATE else Path(r"D:\Projects\Studio One Projects\淋过的大雨\淋过的大雨.song")
+_CLEAN_TEMPLATE = Path(r"D:\Projects\Studio One Projects\淋过的大雨\History\淋过的大雨 20261203-181357 (Autosaved).song")
+TEMPLATE_SONG = (
+    Path(_ENV_TEMPLATE)
+    if _ENV_TEMPLATE
+    else (_CLEAN_TEMPLATE if _CLEAN_TEMPLATE.is_file() else Path(r"D:\Projects\Studio One Projects\淋过的大雨\淋过的大雨.song"))
+)
 STUDIO_ONE_ROOT = Path(r"D:\Projects\Studio One Projects")
 MSCORE_EXE = r"C:\Program Files\MuseScore 4\bin\MuseScore4.exe"
 DEFAULT_STYLE = Path(r"c:\Projects\VSCodeProjects\Kanade\data\音乐\繁星四月 电视剧原声带\piano_score\piano_score.mss")
@@ -537,6 +542,101 @@ def split_hands_generic(
     return finish(rh, False), finish(lh, True)
 
 
+def humanize_hands(
+    rh: list,
+    lh: list,
+    pstem_notes: list[dict],
+    grid: ScoreGrid,
+    max_shift_ms: float = 85.0,
+    chord_spread_ms: float = 22.0,
+) -> tuple[list, list]:
+    """根据独立钢琴分轨的真实起音时间，为左右手事件附加微时值偏移（仅用于 MIDI/Studio One 演奏，不影响量化总谱）。
+
+    每个事件 info 写入：
+    - "beat": 校准后的和弦基准拍位（浮点四分音符拍）
+    - "note_beats": {pitch: 精确拍位}（保留自然轻琶/微滚动，限制在基准拍 ±chord_spread_ms 内）
+    """
+    valid = [
+        (float(n["start"]), float(n["end"]), int(n["pitch"]))
+        for n in pstem_notes
+        if float(n["end"]) - float(n["start"]) >= 0.03
+    ]
+    valid.sort(key=lambda x: x[0])
+    starts = [v[0] for v in valid]
+    max_shift_sec = max_shift_ms / 1000.0
+    spread_sec = chord_spread_ms / 1000.0
+    search_win = max(0.11, max_shift_sec + 0.03)
+
+    def _apply(hand: list) -> list:
+        # 第一遍：为每个事件找对应的原始钢琴起音时间
+        raw_hits: list[tuple[float, dict[int, float]]] = []
+        for on16, dur16, ps, info in hand:
+            q_sec = grid.pos16_to_time(on16)
+            lo = bisect.bisect_left(starts, q_sec - search_win)
+            hi = bisect.bisect_right(starts, q_sec + search_win)
+            window = valid[lo:hi]
+
+            matched_per_p: dict[int, float] = {}
+            for p in ps:
+                # 优先精确同音高，其次八度等价（适配低音抬升八度）
+                cands = [st for st, _, mp in window if mp == p]
+                if not cands:
+                    cands = [st for st, _, mp in window if mp % 12 == p % 12 and abs(mp - p) <= 12]
+                if cands:
+                    best_t = min(cands, key=lambda st: abs(st - q_sec))
+                    if abs(best_t - q_sec) <= max_shift_sec:
+                        matched_per_p[p] = best_t
+
+            if matched_per_p:
+                t_center = float(np.median(list(matched_per_p.values())))
+            elif window:
+                # 回退到窗内最近起音簇（用于轻微移位或补齐音）
+                nearest = min(window, key=lambda v: abs(v[0] - q_sec))[0]
+                t_center = nearest if abs(nearest - q_sec) <= max_shift_sec * 0.75 else q_sec
+            else:
+                t_center = q_sec
+
+            t_center = max(grid.bar_times[0], min(grid.bar_times[-1] - 0.02, t_center))
+            per_p_sec: dict[int, float] = {}
+            for p in ps:
+                tp = matched_per_p.get(p, t_center)
+                tp = max(t_center - spread_sec, min(t_center + spread_sec, tp))
+                tp = max(grid.bar_times[0], min(grid.bar_times[-1] - 0.02, tp))
+                per_p_sec[p] = tp
+            raw_hits.append((t_center, per_p_sec))
+
+        # 第二遍：换算为网格拍位并保证同手事件单调不重叠
+        beats_center = [max(0.0, grid.time_to_16(tc) / 4.0) for tc, _ in raw_hits]
+        for k in range(1, len(beats_center)):
+            if beats_center[k] < beats_center[k - 1] + 0.03:
+                beats_center[k] = beats_center[k - 1] + 0.03
+
+        total_beats = grid.total_16 / 4.0
+        out = []
+        for k, (on16, dur16, ps, info) in enumerate(hand):
+            tc, per_p_sec = raw_hits[k]
+            bc = min(total_beats - 0.05, beats_center[k])
+            nxt_b = beats_center[k + 1] if k + 1 < len(beats_center) else total_beats
+            # 保持与原有时值接近，同时不越过下一音符起音
+            q_end_b = (on16 + dur16) / 4.0
+            end_b = min(nxt_b - 0.015, max(bc + 0.06, q_end_b - 0.015), total_beats)
+            n_beats: dict[int, float] = {}
+            for p in ps:
+                bp = max(0.0, grid.time_to_16(per_p_sec[p]) / 4.0)
+                if k > 0:
+                    bp = max(beats_center[k - 1] + 0.02, bp)
+                bp = min(end_b - 0.04, bp)
+                n_beats[p] = round(bp, 5)
+            new_info = dict(info)
+            new_info["beat"] = round(bc, 5)
+            new_info["length_beats"] = round(max(0.05, end_b - bc), 5)
+            new_info["note_beats"] = n_beats
+            out.append([on16, dur16, ps, new_info])
+        return out
+
+    return _apply(rh), _apply(lh)
+
+
 BLACK = {1, 3, 6, 8, 10}
 SPAN = {(1, 2): 5, (1, 3): 7, (1, 4): 9, (1, 5): 12, (2, 3): 3, (2, 4): 5, (2, 5): 8, (3, 4): 3, (3, 5): 5, (4, 5): 3}
 OFFSET = {1: 0, 2: 2, 3: 4, 4: 5, 5: 7}
@@ -1021,12 +1121,31 @@ def write_midi(melody, rh, lh, grid: ScoreGrid, path: Path, per_bar_tempo: bool 
         data += b"\x00\xff\x2f\x00"
         return b"MTrk" + struct.pack(">I", len(data)) + data
 
-    def notes(evs, ch: int):
+    def notes_quantized(evs, ch: int):
         out = []
         for s, d, ps, vel in evs:
             for p in ps:
                 out.append((s * 120, bytes([0x90 | ch, p, vel])))
                 out.append(((s + d) * 120 - 10, bytes([0x80 | ch, p, 0])))
+        return out
+
+    def notes_piano(evs, ch: int):
+        out = []
+        for s, d, ps, info in evs:
+            vel = info["vel"]
+            n_beats = info.get("note_beats")
+            if n_beats is not None and "beat" in info:
+                end_tick_ev = max(1, round((info["beat"] + info.get("length_beats", d / 4.0)) * 480))
+                for p in ps:
+                    p_b = n_beats.get(p, n_beats.get(str(p), info["beat"]))
+                    on_tk = max(0, round(p_b * 480))
+                    off_tk = max(on_tk + 20, min(end_tick, end_tick_ev))
+                    out.append((on_tk, bytes([0x90 | ch, p, vel])))
+                    out.append((off_tk, bytes([0x80 | ch, p, 0])))
+            else:
+                for p in ps:
+                    out.append((s * 120, bytes([0x90 | ch, p, vel])))
+                    out.append(((s + d) * 120 - 10, bytes([0x80 | ch, p, 0])))
         return out
 
     end_tick = grid.total_16 * 120
@@ -1053,27 +1172,38 @@ def write_midi(melody, rh, lh, grid: ScoreGrid, path: Path, per_bar_tempo: bool 
             t0.append((grid.bar_start[bar_idx] * 120, meta(0x51, round(60_000_000 / bar_bpm).to_bytes(3, "big"))))
 
     mel = [(0, meta(0x03, b"Melody")), (0, bytes([0xC0, 73]))]
-    mel += notes([(n["on"], n["off"] - n["on"], [n["p"]], 96) for n in melody], 0)
+    mel += notes_quantized([(n["on"], n["off"] - n["on"], [n["p"]], 96) for n in melody], 0)
     mel += [(n["on"] * 120, meta(0x05, n["lyric"].encode("utf-8"))) for n in melody if n["lyric"]]
+
+    # 踏板跟随微时值化后的实际低音起音落点，避免提前击键被延后抬踏板截断
+    strike_by_on16: dict[int, float] = {}
+    for ev in lh + rh:
+        on16, _, _, info = ev
+        if "beat" in info:
+            b_val = float(info["beat"])
+            if on16 not in strike_by_on16 or b_val < strike_by_on16[on16]:
+                strike_by_on16[on16] = b_val
 
     pedal = []
     pedal_beats = []
     for c0, _, c in grid.chords:
         if c.none or grid.bar_of(c0) in grid.no_pedal_bars:
             continue
-        t = c0 * 120
-        b = c0 / 4.0
-        if t:
-            pedal.append((t + PEDAL_LIFT, 0))
-            pedal_beats.append({"beat": round(b + PEDAL_LIFT / 480.0, 6), "value": 0.0})
-        pedal.append((t + PEDAL_DOWN, 127))
-        pedal_beats.append({"beat": round(b + PEDAL_DOWN / 480.0, 6), "value": 1.0})
+        b = strike_by_on16.get(c0, c0 / 4.0)
+        t = max(0, round(b * 480))
+        if c0 > 0:
+            lift_t = max(0, t + PEDAL_LIFT)
+            pedal.append((lift_t, 0))
+            pedal_beats.append({"beat": round(lift_t / 480.0, 6), "value": 0.0})
+        down_t = min(end_tick - 1, t + PEDAL_DOWN)
+        pedal.append((down_t, 127))
+        pedal_beats.append({"beat": round(down_t / 480.0, 6), "value": 1.0})
     pedal.append((end_tick, 0))
     pedal_beats.append({"beat": grid.total_16 / 4.0, "value": 0.0})
 
     def piano(evs, name: str, ch: int):
         msgs = [(0, meta(0x03, name.encode())), (0, bytes([0xC0 | ch, 0]))]
-        msgs += notes([(s, d, ps, info["vel"]) for s, d, ps, info in evs], ch)
+        msgs += notes_piano(evs, ch)
         msgs += [(t, bytes([0xB0 | ch, 64, v])) for t, v in pedal]
         return msgs
 
@@ -1287,10 +1417,26 @@ def build_studio_one_project(
 
     score_len_beats = float(score_data["total_beats"])
 
-    rh_notes = [(on / 4.0, max(0.05, dur / 4.0 - 0.02), p, info["vel"] / 127.0)
-                for on, dur, ps, info in score_data["rh"] for p in ps]
-    lh_notes = [(on / 4.0, max(0.05, dur / 4.0 - 0.02), p, info["vel"] / 127.0)
-                for on, dur, ps, info in score_data["lh"] for p in ps]
+    def _hand_to_musicx_notes(evs):
+        out = []
+        for on, dur, ps, info in evs:
+            vel = info["vel"] / 127.0
+            n_beats = info.get("note_beats")
+            if n_beats is not None and "beat" in info:
+                end_b = float(info["beat"]) + float(info.get("length_beats", dur / 4.0))
+                for p in ps:
+                    st = float(n_beats.get(p, n_beats.get(str(p), info["beat"])))
+                    ln = max(0.05, end_b - st)
+                    out.append((st, ln, p, vel))
+            else:
+                st = on / 4.0
+                ln = max(0.05, dur / 4.0 - 0.02)
+                for p in ps:
+                    out.append((st, ln, p, vel))
+        return out
+
+    rh_notes = _hand_to_musicx_notes(score_data["rh"])
+    lh_notes = _hand_to_musicx_notes(score_data["lh"])
     mel_notes, mel_lyrics = [], []
     for n in score_data["melody"]:
         st = n["on"] / 4.0
@@ -1303,8 +1449,73 @@ def build_studio_one_project(
     mx_lh = make_musicx(lh_notes, program=0, pedal=score_data["pedal"])
     mx_mel = make_musicx(mel_notes, program=73, pedal=None, lyrics=mel_lyrics)
 
+    # 构造 Studio One 分段速度轨与拍号轨（小节级精确映射：秒 <-> 拍）
+    bar_times = [float(x) for x in score_data.get("bar_times", [])]
+    bar_beats_list = [int(x) for x in score_data.get("bar_beats", [])]
+    bar_start_16 = [int(x) for x in score_data.get("bar_start_16", [])]
+    nbars = len(bar_beats_list)
+    use_tempo_map = (
+        len(bar_times) == nbars + 1
+        and len(bar_start_16) == nbars
+        and nbars > 0
+        and any(
+            abs((bar_times[i + 1] - bar_times[i]) - bar_beats_list[i] * beat_sec) > 0.015
+            for i in range(nbars)
+        )
+    )
+
+    # 合并相邻速度差 < 0.02 BPM 的小节段，保证 TempoTrack 干净清晰
+    tempo_segments: list[tuple[float, float, float, float]] = []  # (start_sec, end_sec, start_beat, seg_bpm)
+    if use_tempo_map:
+        # 第 1 小节预备拍（0 .. score_start_beat @ bpm）
+        first_bar_sec = bar_times[1] - bar_times[0]
+        first_bar_bpm = 60.0 * bar_beats_list[0] / first_bar_sec
+        raw_segs: list[tuple[float, float, float, float]] = [
+            (0.0, score_start_beat * beat_sec, 0.0, bpm)
+        ]
+        for i in range(nbars):
+            s0 = audio_start_sec + bar_times[i]
+            s1 = audio_start_sec + bar_times[i + 1]
+            b0 = score_start_beat + bar_start_16[i] / 4.0
+            sbpm = 60.0 * bar_beats_list[i] / max(0.05, s1 - s0)
+            raw_segs.append((s0, s1, b0, sbpm))
+        for s0, s1, b0, sbpm in raw_segs:
+            if tempo_segments and abs(tempo_segments[-1][3] - sbpm) < 0.02:
+                prev = tempo_segments[-1]
+                # 合并并重新计算精确平均 BPM 以防累计舍入误差
+                tot_sec = s1 - prev[0]
+                tot_beats = (b0 + (s1 - s0) * sbpm / 60.0) - prev[2]
+                avg_bpm = 60.0 * tot_beats / max(0.05, tot_sec)
+                tempo_segments[-1] = (prev[0], s1, prev[2], avg_bpm)
+            else:
+                tempo_segments.append((s0, s1, b0, sbpm))
+    else:
+        tempo_segments = [(0.0, 1.7976931348623156386368421785227527018228425601508e+200, 0.0, bpm)]
+
+    # 拍号段（beat 0 默认 4/4；小节拍数变化时自动插入 TimeSignatureMapSegment）
+    timesig_segments: list[tuple[float, int]] = [(0.0, 4)]
+    if nbars > 0 and len(bar_start_16) == nbars:
+        cur_num = 4
+        for i in range(nbars):
+            if bar_beats_list[i] != cur_num:
+                timesig_segments.append((score_start_beat + bar_start_16[i] / 4.0, bar_beats_list[i]))
+                cur_num = bar_beats_list[i]
+
     def raw_sec_to_s1_beat(t: float) -> float:
-        return max(0.0, (audio_start_sec + t) / beat_sec)
+        s_t = audio_start_sec + t
+        if s_t <= 0.0:
+            return 0.0
+        if not use_tempo_map:
+            return s_t / beat_sec
+        if s_t <= audio_start_sec + bar_times[0]:
+            return s_t / beat_sec
+        if s_t >= audio_start_sec + bar_times[-1]:
+            last_bpm = tempo_segments[-1][3]
+            return score_start_beat + score_len_beats + (s_t - (audio_start_sec + bar_times[-1])) * last_bpm / 60.0
+        idx = bisect.bisect_right(bar_times, t) - 1
+        idx = max(0, min(nbars - 1, idx))
+        frac = (t - bar_times[idx]) / max(1e-6, bar_times[idx + 1] - bar_times[idx])
+        return score_start_beat + bar_start_16[idx] / 4.0 + frac * bar_beats_list[idx]
 
     def raw_inst_to_musicx(raw_notes: list[dict], program: int) -> tuple[bytes, float]:
         ns = []
@@ -1492,8 +1703,52 @@ def build_studio_one_project(
             if fn == "Song/song.xml":
                 s = raw.decode("utf-8-sig")
                 s = re.sub(r'timeFormat="0" length="300"', f'timeFormat="0" length="{int(song_length_sec)}"', s, count=1)
-                s = re.sub(r'<EnvelopePoint value="[^"]+"/>', f'<EnvelopePoint value="{env_val:.17g}"/>', s, count=1)
-                s = re.sub(r'tempo="0\.952380952380952[^"]+"', f'tempo="{tempo_val:.17g}"', s, count=1)
+
+                # 写入单段或多段 TempoMap（秒坐标与 BPM 包络）
+                inf_end = "1.7976931348623156386368421785227527018228425601508e+200"
+                env_lines = []
+                seg_lines = []
+                for idx_seg, (s0, s1, b0, sbpm) in enumerate(tempo_segments):
+                    ev_v = (sbpm - 10.0) / 390.0
+                    t_v = 60.0 / sbpm
+                    if idx_seg == 0:
+                        env_lines.append(f'\t\t\t\t\t<EnvelopePoint value="{ev_v:.17g}"/>')
+                    else:
+                        env_lines.append(f'\t\t\t\t\t<EnvelopePoint start="{s0:.17g}" value="{ev_v:.17g}"/>')
+                    end_s = inf_end if idx_seg == len(tempo_segments) - 1 else f"{s1:.17g}"
+                    start_s = "0" if idx_seg == 0 else f"{s0:.17g}"
+                    seg_lines.append(
+                        f'\t\t\t\t<TempoMapSegment curveType="0" start="{start_s}" end="{end_s}"\r\n'
+                        f'\t\t\t\t                 tempo="{t_v:.17g}"/>'
+                    )
+                tempo_block = (
+                    '\t\t\t<TempoMap x:id="tempoMap">\r\n'
+                    '\t\t\t\t<Attributes x:id="envelope">\r\n'
+                    + "\r\n".join(env_lines) + "\r\n"
+                    + '\t\t\t\t</Attributes>\r\n'
+                    + "\r\n".join(seg_lines) + "\r\n"
+                    + '\t\t\t</TempoMap>'
+                )
+                s = re.sub(r'\t\t\t<TempoMap x:id="tempoMap">.*?\t\t\t</TempoMap>', tempo_block, s, count=1, flags=re.S)
+
+                # 写入单段或多段 TimeSignatureMap（含 2/4、3/4、5/4 等结构小节）
+                ts_lines = [
+                    f'\t\t\t\t<TimeSignatureMapSegment start="{b_ts:g}" numerator="{num_ts}" denominator="4" type="0"/>'
+                    for b_ts, num_ts in timesig_segments
+                ]
+                ts_block = (
+                    '\t\t\t<TimeSignatureMap x:id="timeSignatureMap">\r\n'
+                    + "\r\n".join(ts_lines) + "\r\n"
+                    + '\t\t\t</TimeSignatureMap>'
+                )
+                s = re.sub(
+                    r'\t\t\t<TimeSignatureMap x:id="timeSignatureMap">.*?\t\t\t</TimeSignatureMap>',
+                    ts_block,
+                    s,
+                    count=1,
+                    flags=re.S,
+                )
+
                 s = re.sub(
                     r'<TimeZone start="0" end="[^"]+" name=""/>',
                     f'<TimeZone start="0" end="{song_length_sec + 30:.17g}" name=""/>',
